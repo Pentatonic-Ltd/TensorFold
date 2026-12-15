@@ -41,6 +41,7 @@ test "Flash Next constraint: temporary packed MTP scratch releases only its own 
     var run: fz.Run = undefined;
     run.arena = arena.allocator();
     run.device = .{};
+    run.shape = @import("flashnext_memory").shape.qwen4_35b;
     run.load_limit = 0;
     run.held = .empty;
     run.follow = null;

@@ -7,8 +7,7 @@ const lane_w = fz.lane_w;
 const rows_load = fz.rows_load;
 const variants = fz.variants;
 const tfq3 = @import("tfq3.zig");
-const D = fz.D;
-const WIDE = fz.WIDE;
+const mtp_widths = @import("mtp_widths.zig");
 const MAXR = fz.MAXR;
 const Buf = fz.Buf;
 const POOL_BLOCKS = fz.POOL_BLOCKS;
@@ -47,6 +46,7 @@ pub fn mtpEncode(m: *Model, slot: usize, rows: usize, ids: Buf, streams: Buf, ou
 
 pub fn mtpMeta(m: *Model, sl: *Slot, rows: usize) !void {
     const h = &m.mtp;
+    const wd = try mtp_widths.Widths.of(m.r.shape);
     sl.rows.b.slice(i32, 1)[0] = @intCast(rows);
     sl.md.b.slice(i32, 2)[0] = @intCast(rows);
     sl.md4.b.slice(i32, 2)[0] = @intCast(4 * rows);
@@ -59,11 +59,12 @@ pub fn mtpMeta(m: *Model, sl: *Slot, rows: usize) !void {
     }
     const kvm = sl.kvmeta.b.slice(u32, 3);
     kvm[0], kvm[1], kvm[2] = .{ @intCast(h.pos), @intCast(m.cap), @intCast(rows) };
-    sl.n_add.b.slice(u32, 1)[0] = @intCast(rows * WIDE);
+    sl.n_add.b.slice(u32, 1)[0] = @intCast(try mtp_widths.span(&.{ rows, wd.wide }));
 }
 
 pub fn mtpLayer(m: *Model, sl: *Slot, rows: usize, ids: Buf, streams: Buf, out: Buf) !void {
     const r = m.r;
+    const wd = try mtp_widths.Widths.of(r.shape);
     const t = &m.t;
     const h = &m.mtp;
     r.rows = rows;
@@ -72,20 +73,20 @@ pub fn mtpLayer(m: *Model, sl: *Slot, rows: usize, ids: Buf, streams: Buf, out: 
     try variants.callAs(r, "mtp:qa_embed_rows@embed", rows, &.{ ids, m.embed[0], m.embed[1], m.embed[2] }, &.{h.emb}, variants.width(&ce, "BITS", "GS", m.embed_w));
     try r.call("mtp:q4_rms_rows@mtp.enorm", &.{ h.emb, h.enorm, t.eps }, &.{h.en});
     if (!r.fused_xsum) try r.call("mtp:lane_qmm_xsum#[2560]", &.{ h.en, sl.md }, &.{t.xs});
-    try m.mtpLane(h.fce, "mtp:lane_qmm_bytes_grouped@mtp.fce", h.en, sl.md, rows, D, h.e);
+    try m.mtpLane(h.fce, "mtp:lane_qmm_bytes_grouped@mtp.fce", h.en, sl.md, rows, wd.hidden, h.e);
     try r.call("mtp:q4_rms_rows@mtp.hnorm", &.{ streams, h.hnorm, t.eps }, &.{h.hn});
     if (!r.fused_xsum) try r.call("mtp:lane_qmm_xsum#[4R, 2560]", &.{ h.hn, sl.md4 }, &.{t.xs});
-    try m.mtpLane(h.fch, "mtp:lane_qmm_bytes_grouped@mtp.fch", h.hn, sl.md4, 4 * rows, D, h.hs);
+    try m.mtpLane(h.fch, "mtp:lane_qmm_bytes_grouped@mtp.fch", h.hn, sl.md4, 4 * rows, wd.hidden, h.hs);
     r.enc.setPipeline(r.add_pipe);
     for ([_]Buf{ h.e, h.hs, h.h[0], sl.n_add }, 0..) |b, j| r.enc.setBuffer(b.b, b.off, j);
-    r.enc.dispatchThreads(mtl.Size.of(rows * WIDE, 1, 1), mtl.Size.of(256, 1, 1));
+    r.enc.dispatchThreads(mtl.Size.of(try mtp_widths.span(&.{ rows, wd.wide }), 1, 1), mtl.Size.of(256, 1, 1));
     if (!r.serial) r.enc.barrier();
     try r.call("mtp:q4_hc_norm_none#[10240]", &.{h.h[0]}, &.{ h.h[1], t.ssp });
     const down = [_][]const u8{ "mtp:qa_hc_down@mtp.ahc", "mtp:qa_hc_down@mtp.mhc", "mtp:qa_hc_down@mtp.mix" };
     const up = [_][]const u8{ "mtp:qa_hc_up@mtp.ahc", "mtp:qa_hc_up@mtp.mhc", "mtp:qa_hc_up@mtp.mix" };
     try m.mtpProject(h.h[1], h.ahc, down[0], up[0], t.inj_a, sl.rows);
     if (!r.fused_xsum) try r.call("mtp:lane_qmm_xsum#[2560]", &.{ t.mixed, sl.md }, &.{t.xs});
-    try m.mtpLane(h.proj, "mtp:lane_qmm_bytes_grouped@mtp.att.proj", t.mixed, sl.md, rows, D, t.p);
+    try m.mtpLane(h.proj, "mtp:lane_qmm_bytes_grouped@mtp.att.proj", t.mixed, sl.md, rows, wd.hidden, t.p);
     try r.call("mtp:q4_attn_prep@mtp.att", &.{ t.p, sl.pos8, h.qn, h.kn, h.iqn, t.eps, t.log2base }, &.{ t.q, t.kout, t.iq });
     r.enc.setPipeline(r.kv_pipe);
     for ([_]Buf{ t.kout, t.p, h.keys, h.vals, h.raw, sl.kvmeta }, 0..) |b, j| r.enc.setBuffer(b.b, b.off, j);
@@ -133,13 +134,13 @@ pub fn mtpLayer(m: *Model, sl: *Slot, rows: usize, ids: Buf, streams: Buf, out: 
         const keep: Buf = if (r.gpu_round) r.ar else sl.rows;
         r.enc.setPipeline(r.take_pipe);
         for ([_]Buf{ t.aout, h.h[1], t.inj_a, keep }, 0..) |b, j| r.enc.setBuffer(b.b, b.off, j);
-        r.enc.dispatchThreads(mtl.Size.of(WIDE, 1, 1), mtl.Size.of(256, 1, 1));
+        r.enc.dispatchThreads(mtl.Size.of(wd.wide, 1, 1), mtl.Size.of(256, 1, 1));
         if (!r.serial) r.enc.barrier();
     }
     r.rows = 1;
     const md1 = r.head_md1 orelse h.md1; // a gated chain step's (gate.zig)
     if (!r.fused_xsum) try r.call("mtp:lane_qmm_xsum#[6144]", &.{ t.aout, md1 }, &.{t.xs});
-    try m.mtpLane(h.out, "mtp:lane_qmm_bytes_grouped@mtp.att.o", t.aout, md1, 1, 6144, t.branch);
+    try m.mtpLane(h.out, "mtp:lane_qmm_bytes_grouped@mtp.att.o", t.aout, md1, 1, wd.attn, t.branch);
     try r.call("mtp:q4_hc_norm_plain#[10240]", &.{ h.h[1], t.inj_a, t.branch }, &.{ h.h[0], t.ssp });
     try m.mtpProject(h.h[0], h.mhc, down[1], up[1], t.inj_m, md1);
     try r.router("mtp:q4_router_float@mtp.moe", t.mixed, h.router, md1, t.lg, 1);
@@ -154,19 +155,19 @@ pub fn mtpLayer(m: *Model, sl: *Slot, rows: usize, ids: Buf, streams: Buf, out: 
     if (r.tp != null and r.dense and h.draft.w == null) {
         const tp = r.tp.?;
         const six = try h.draft.recorded();
-        const n = six.wq.b.length() * 4 / (3 * D);
+        const n = six.wq.b.length() * 4 / (3 * wd.hidden);
         const tiles = n / 32;
         const half = (tiles + 1) / 2;
         const t0: usize = if (tp.rank == 0) 0 else half;
         const tn: usize = if (tp.rank == 0) half else tiles - half;
-        r.denseTiles(x, D, six, h.logits, t0, tn);
+        r.denseTiles(x, wd.hidden, six, h.logits, t0, tn);
         const lo = @min(t0 * 32, h.ids_n);
         const hi = @min((t0 + tn) * 32, h.ids_n);
         try tp.argmax(&r.enc, h.logits, n, lo, hi - lo, Buf{ .b = tp.pick_tmp }, Buf{ .b = tp.one }, 1);
         tp.mapIds(r.enc, h.ids, out);
         return;
     }
-    try m.mtpLane(h.draft, "mtp:lane_qmm_bytes_grouped@mtp.draft", x, md1, 1, D, h.logits);
+    try m.mtpLane(h.draft, "mtp:lane_qmm_bytes_grouped@mtp.draft", x, md1, 1, wd.hidden, h.logits);
     if (r.head_draw) |d| { // a sampled reply's draft under its keyed rule, as the target draws that position
         @import("sample.zig").drawIdAt(r.enc, &r.draws, h.logits, h.ids, h.ids_n, d, out);
         if (!r.serial) r.enc.barrier();
@@ -209,11 +210,12 @@ pub fn mtpProject(m: *Model, hn: Buf, hc: Hc, down: []const u8, up: []const u8, 
 }
 
 pub fn mtpAbsorb(m: *Model, nexts: []const u32, streams: Buf) !u32 {
+    const wd = try mtp_widths.Widths.of(m.r.shape);
     var at: usize = 0;
     var d: u32 = 0;
     while (at < nexts.len) {
         const n = @min(MAXR, nexts.len - at);
-        d = try m.mtpRun(nexts[at .. at + n], .{ .b = streams.b, .off = streams.off + at * WIDE * 2 });
+        d = try m.mtpRun(nexts[at .. at + n], .{ .b = streams.b, .off = streams.off + try mtp_widths.span(&.{ at, wd.wide, 2 }) });
         at += n;
     }
     return d;

@@ -5,11 +5,10 @@ const lanes = @import("lanes");
 const sample = @import("sample.zig");
 const fz = @import("replay.zig");
 const variants = @import("variants.zig");
+const mtp_widths = @import("mtp_widths.zig");
 const Session = @import("session.zig").Session;
 const Buf = fz.Buf;
 const MAXR = fz.MAXR;
-const WIDE = fz.WIDE;
-const D = fz.D;
 const CALLS = 2 * MAXR; // one a step: an absorb in at most MAXR groups, then at most MAXR - 1 chained steps
 
 /// Host values every packed step reads at run time, one slot a step (the command buffer reads them all at once).
@@ -17,7 +16,7 @@ pub const Scratch = struct {
     md: mtl.Buffer, // [rows, 16, 0 ...] 8 words, two a step: its rows, then its streams (the tail)
     md4: mtl.Buffer, // [4 rows, padded to 16, 0 ...] 8 words a step
     one: mtl.Buffer, // [rows] 4 words a step
-    n_add: mtl.Buffer, // [rows * WIDE] 4 words a step
+    n_add: mtl.Buffer, // [rows * hidden * hc_count] 4 words a step
     pos8: mtl.Buffer, // the packed rows' positions, MAXR a step
     ids: mtl.Buffer, // an absorb's packed follow ids, MAXR a step
     keep: mtl.Buffer, // stream q's last row less q, plus one (fz_mtp_take's keep), MAXR a step
@@ -65,7 +64,7 @@ pub fn scratch(st: *State, r: *fz.Run, ids_n: usize) !*Scratch {
         .ids = try r.buffer(CALLS * MAXR * 4),
         .keep = try r.buffer(CALLS * MAXR * 4),
         .outs = try r.buffer(MAXR * MAXR * 4),
-        .chain = .{ .b = try r.buffer(MAXR * WIDE * 2) },
+        .chain = .{ .b = try r.buffer(try mtp_widths.span(&.{ MAXR, (try mtp_widths.Widths.of(r.shape)).wide, 2 })) },
         .logits = .{ .b = try r.buffer(MAXR * ids_n * 2) },
     };
     return &st.x.?;
@@ -132,6 +131,7 @@ fn step(st: *State, m: *fz.Model, x: *Scratch, g: []const Row, p0: usize, j: usi
     const r = m.r;
     const t = &m.t;
     const h = &m.mtp;
+    const wd = try mtp_widths.Widths.of(r.shape);
     const c = st.calls;
     if (c >= CALLS) return error.DraftOutOfStep;
     st.calls += 1;
@@ -156,7 +156,7 @@ fn step(st: *State, m: *fz.Model, x: *Scratch, g: []const Row, p0: usize, j: usi
     const md4 = x.md4.slice(i32, CALLS * 8)[c * 8 ..][0..8];
     md4.* = .{ @intCast(4 * n), @intCast(16 * ((4 * n + 15) / 16)), 0, 0, 0, 0, 0, 0 };
     x.one.slice(i32, CALLS * 4)[c * 4] = @intCast(n);
-    x.n_add.slice(u32, CALLS * 4)[c * 4] = @intCast(n * WIDE);
+    x.n_add.slice(u32, CALLS * 4)[c * 4] = @intCast(try mtp_widths.span(&.{ n, wd.wide }));
     const pos: Buf = .{ .b = x.pos8, .off = c * MAXR * 4 };
     const in: Buf = if (j == 0) .{ .b = x.ids, .off = c * MAXR * 4 } else .{ .b = x.outs, .off = (j - 1) * MAXR * 4 };
     r.rows = n;
@@ -165,25 +165,25 @@ fn step(st: *State, m: *fz.Model, x: *Scratch, g: []const Row, p0: usize, j: usi
     try variants.callAs(r, "mtp:qa_embed_rows@embed", n, &.{ in, m.embed[0], m.embed[1], m.embed[2] }, &.{h.emb}, variants.width(&ce, "BITS", "GS", m.embed_w));
     try r.call("mtp:q4_rms_rows@mtp.enorm", &.{ h.emb, h.enorm, t.eps }, &.{h.en});
     if (!r.fused_xsum) try r.call("mtp:lane_qmm_xsum#[2560]", &.{ h.en, md }, &.{t.xs});
-    try m.mtpLane(h.fce, "mtp:lane_qmm_bytes_grouped@mtp.fce", h.en, md, n, D, h.e);
+    try m.mtpLane(h.fce, "mtp:lane_qmm_bytes_grouped@mtp.fce", h.en, md, n, wd.hidden, h.e);
     if (j == 0) { // each stream's hidden rows from where verify left them, into its packed rows
         for (g, starts[0..g.len]) |w, s0| {
             r.rows = w.follow.len;
-            try r.call("mtp:q4_rms_rows@mtp.hnorm", &.{ w.hidden, h.hnorm, t.eps }, &.{h.hn.at(s0 * WIDE * 2)});
+            try r.call("mtp:q4_rms_rows@mtp.hnorm", &.{ w.hidden, h.hnorm, t.eps }, &.{h.hn.at(try mtp_widths.span(&.{ s0, wd.wide, 2 }))});
         }
         r.rows = n;
     } else try r.call("mtp:q4_rms_rows@mtp.hnorm", &.{ x.chain, h.hnorm, t.eps }, &.{h.hn});
     const md4b: Buf = .{ .b = x.md4, .off = c * 32 };
     if (!r.fused_xsum) try r.call("mtp:lane_qmm_xsum#[4R, 2560]", &.{ h.hn, md4b }, &.{t.xs});
-    try m.mtpLane(h.fch, "mtp:lane_qmm_bytes_grouped@mtp.fch", h.hn, md4b, 4 * n, D, h.hs);
+    try m.mtpLane(h.fch, "mtp:lane_qmm_bytes_grouped@mtp.fch", h.hn, md4b, 4 * n, wd.hidden, h.hs);
     r.enc.setPipeline(r.add_pipe);
     for ([_]Buf{ h.e, h.hs, h.h[0], .{ .b = x.n_add, .off = c * 16 } }, 0..) |bb, i| r.enc.setBuffer(bb.b, bb.off, i);
-    r.enc.dispatchThreads(mtl.Size.of(n * WIDE, 1, 1), mtl.Size.of(256, 1, 1));
+    r.enc.dispatchThreads(mtl.Size.of(try mtp_widths.span(&.{ n, wd.wide }), 1, 1), mtl.Size.of(256, 1, 1));
     if (!r.serial) r.enc.barrier();
     try r.call("mtp:q4_hc_norm_none#[10240]", &.{h.h[0]}, &.{ h.h[1], t.ssp });
     try m.mtpProject(h.h[1], h.ahc, "mtp:qa_hc_down@mtp.ahc", "mtp:qa_hc_up@mtp.ahc", t.inj_a, .{ .b = x.one, .off = c * 16 });
     if (!r.fused_xsum) try r.call("mtp:lane_qmm_xsum#[2560]", &.{ t.mixed, md }, &.{t.xs});
-    try m.mtpLane(h.proj, "mtp:lane_qmm_bytes_grouped@mtp.att.proj", t.mixed, md, n, D, t.p);
+    try m.mtpLane(h.proj, "mtp:lane_qmm_bytes_grouped@mtp.att.proj", t.mixed, md, n, wd.hidden, t.p);
     try r.call("mtp:q4_attn_prep@mtp.att", &.{ t.p, pos, h.qn, h.kn, h.iqn, t.eps, t.log2base }, &.{ t.q, t.kout, t.iq });
     const kc = r.shapes.get("Kc_shape").?;
     for (g, starts[0..g.len]) |w, s0| try attend(r, t, w.s, j, s0, if (j == 0) w.follow.len else 1);
@@ -194,8 +194,8 @@ fn step(st: *State, m: *fz.Model, x: *Scratch, g: []const Row, p0: usize, j: usi
     for (0..g.len) |q| if (keep[q] > 1) { // stream q's last row into row q (sources lie past every row written)
         r.enc.setPipeline(r.take_pipe);
         const kb: Buf = .{ .b = x.keep, .off = (c * MAXR + q) * 4 };
-        for ([_]Buf{ t.aout.at(q * 6144 * 2), h.h[1].at(q * WIDE * 2), t.inj_a.at(q * 4 * 2), kb }, 0..) |bb, i| r.enc.setBuffer(bb.b, bb.off, i);
-        r.enc.dispatchThreads(mtl.Size.of(WIDE, 1, 1), mtl.Size.of(256, 1, 1));
+        for ([_]Buf{ t.aout.at(try mtp_widths.span(&.{ q, wd.attn, 2 })), h.h[1].at(try mtp_widths.span(&.{ q, wd.wide, 2 })), t.inj_a.at(q * 4 * 2), kb }, 0..) |bb, i| r.enc.setBuffer(bb.b, bb.off, i);
+        r.enc.dispatchThreads(mtl.Size.of(wd.wide, 1, 1), mtl.Size.of(256, 1, 1));
         took = true;
     };
     if (took and !r.serial) r.enc.barrier();
@@ -211,13 +211,14 @@ fn step(st: *State, m: *fz.Model, x: *Scratch, g: []const Row, p0: usize, j: usi
 fn attend(r: *fz.Run, t: *fz.Tmp, s: *Session, j: usize, row: usize, rows: usize) !void {
     const h = &s.m.mtp;
     const sl = &h.slots[j];
-    const q = t.q.at(row * 24 * 256 * 2);
-    const iq = t.iq.at(row * 4 * 128 * 2);
-    const po = t.po.at(row * 24 * 16 * 256 * 4);
-    const pm = t.pm.at(row * 24 * 16 * 2 * 4);
+    const wd = try mtp_widths.Widths.of(r.shape);
+    const q = t.q.at(try mtp_widths.span(&.{ row, wd.heads, wd.head_dim, 2 }));
+    const iq = t.iq.at(try mtp_widths.span(&.{ row, wd.index, 2 }));
+    const po = t.po.at(try mtp_widths.span(&.{ row, wd.heads, 16, wd.head_dim, 4 }));
+    const pm = t.pm.at(try mtp_widths.span(&.{ row, wd.heads, 16, 2, 4 }));
     r.rows = rows;
     r.enc.setPipeline(r.kv_pipe);
-    for ([_]Buf{ t.kout.at(row * 2 * 256 * 2), t.p.at(row * 13952 * 2), h.keys, h.vals, h.raw, sl.kvmeta }, 0..) |bb, i| r.enc.setBuffer(bb.b, bb.off, i);
+    for ([_]Buf{ t.kout.at(try mtp_widths.span(&.{ row, wd.kv, 2 })), t.p.at(try mtp_widths.span(&.{ row, wd.proj, 2 })), h.keys, h.vals, h.raw, sl.kvmeta }, 0..) |bb, i| r.enc.setBuffer(bb.b, bb.off, i);
     r.enc.dispatchThreads(mtl.Size.of(512 * rows, 1, 1), mtl.Size.of(256, 1, 1));
     if (!r.serial) r.enc.barrier();
     try r.shapes.put(r.arena, "Kc_shape", s.shape);
@@ -238,17 +239,18 @@ fn tail(m: *fz.Model, x: *Scratch, g: []const Row, md1: Buf, p0: usize, j: usize
     const r = m.r;
     const t = &m.t;
     const h = &m.mtp;
+    const wd = try mtp_widths.Widths.of(r.shape);
     r.rows = n;
     if (!r.fused_xsum) try r.call("mtp:lane_qmm_xsum#[6144]", &.{ t.aout, md1 }, &.{t.xs});
-    try m.mtpLane(h.out, "mtp:lane_qmm_bytes_grouped@mtp.att.o", t.aout, md1, n, 6144, t.branch);
+    try m.mtpLane(h.out, "mtp:lane_qmm_bytes_grouped@mtp.att.o", t.aout, md1, n, wd.attn, t.branch);
     try r.call("mtp:q4_hc_norm_plain#[10240]", &.{ h.h[1], t.inj_a, t.branch }, &.{ h.h[0], t.ssp });
     try m.mtpProject(h.h[0], h.mhc, "mtp:qa_hc_down@mtp.mhc", "mtp:qa_hc_up@mtp.mhc", t.inj_m, md1);
     try experts(m, md1, n);
-    const out = x.chain.at(p0 * WIDE * 2);
+    const out = x.chain.at(try mtp_widths.span(&.{ p0, wd.wide, 2 }));
     try r.call("mtp:q4_hc_norm_grouped#[10240]", &.{ h.h[0], t.inj_m, t.ydown, t.wts, t.lg }, &.{ out, t.ssp });
     try m.mtpProject(out, h.mix, "mtp:qa_hc_down@mtp.mix", "mtp:qa_hc_up@mtp.mix", t.inj_a, md1);
     if (!r.fused_xsum) try r.call("mtp:lane_qmm_xsum#[2560]", &.{ t.mixed, md1 }, &.{t.xs});
-    try m.mtpLane(h.draft, "mtp:lane_qmm_bytes_grouped@mtp.draft", t.mixed, md1, n, D, x.logits);
+    try m.mtpLane(h.draft, "mtp:lane_qmm_bytes_grouped@mtp.draft", t.mixed, md1, n, wd.hidden, x.logits);
     var draws: [MAXR]?lanes.Sampling = @splat(null);
     var at: [MAXR]u64 = @splat(0);
     var any = false;
